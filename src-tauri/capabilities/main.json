@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "仅主窗口使用目录对话框与事件",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:allow-open", "dialog:allow-save"]
+}
