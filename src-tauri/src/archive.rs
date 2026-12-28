@@ -18,7 +18,8 @@ use std::{
 
 pub const RESULT_MAGIC: &str = "dupscan-result";
 pub const PROGRESS_MAGIC: &str = "dupscan-progress";
-pub const ARCHIVE_VERSION: u32 = 1;
+const RESULT_VERSION: u32 = 1;
+pub const PROGRESS_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -315,7 +316,7 @@ fn write_json(path: &Path, data: &impl Serialize) -> Result<(), String> {
 pub fn save_result_file(path: &Path, options: &Options, report: &Report) -> Result<(), String> {
     let archive = ResultArchive {
         magic: RESULT_MAGIC.into(),
-        version: ARCHIVE_VERSION,
+        version: RESULT_VERSION,
         saved_at: now_millis(),
         options: options.clone(),
         report: SavedReport::from(report),
@@ -437,7 +438,7 @@ fn validate_groups(groups: &[SavedGroup], mode: Mode, roots: &[PathBuf]) -> Resu
 fn validate_result(archive: &ResultArchive) -> Result<(), String> {
     let r = &archive.report;
     if archive.magic != RESULT_MAGIC
-        || archive.version != ARCHIVE_VERSION
+        || archive.version != RESULT_VERSION
         || r.mode != archive.options.mode
         || !(1..=32).contains(&r.workers)
     {
@@ -564,7 +565,7 @@ pub(crate) fn validate_progress(archive: &ProgressArchive) -> Result<(), String>
         input = stage.output;
     }
     if archive.magic != PROGRESS_MAGIC
-        || archive.version != ARCHIVE_VERSION
+        || archive.version != PROGRESS_VERSION
         || !(1..=32).contains(&archive.workers)
         || !p.paused
         || p.done > p.total
@@ -648,7 +649,13 @@ pub fn load_archive_file(path: &Path) -> Result<LoadedFile, String> {
     let bytes = fs::read(path).map_err(|e| format!("无法读取存档文件 · {e}"))?;
     let header: Header =
         serde_json::from_slice(&bytes).map_err(|_| "文件不是有效的 DupScan 存档或已损坏")?;
-    if header.version != ARCHIVE_VERSION {
+    let legacy_progress = header.magic == PROGRESS_MAGIC && header.version == 1;
+    let expected = if header.magic == PROGRESS_MAGIC {
+        PROGRESS_VERSION
+    } else {
+        RESULT_VERSION
+    };
+    if header.version != expected && !legacy_progress {
         return Err(format!(
             "不支持的存档版本（{}），请使用匹配的 DupScan 版本打开",
             header.version
@@ -662,8 +669,19 @@ pub fn load_archive_file(path: &Path) -> Result<LoadedFile, String> {
             Ok(LoadedFile::Result(archive))
         }
         PROGRESS_MAGIC => {
-            let archive: ProgressArchive =
-                serde_json::from_slice(&bytes).map_err(|e| format!("进度存档格式无效 · {e}"))?;
+            // Version 1 tasks without the retired 32-bin text fingerprint
+            // (e.g. enumeration and exact scans) can still be resumed.
+            let mut archive: ProgressArchive = serde_json::from_slice(&bytes).map_err(|e| {
+                if legacy_progress {
+                    "旧版进度存档无法读取。含旧文本指纹的进度请用 DupScan v1.0.0 继续，或重新扫描。"
+                        .to_string()
+                } else {
+                    format!("进度存档格式无效 · {e}")
+                }
+            })?;
+            if legacy_progress {
+                archive.version = PROGRESS_VERSION;
+            }
             validate_progress(&archive)?;
             Ok(LoadedFile::Progress(archive))
         }

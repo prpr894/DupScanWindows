@@ -1,6 +1,6 @@
 [package]
 name = "dupscan"
-version = "1.0.0"
+version = "1.0.1"
 description = "Windows 重复文件与相似内容扫描器"
 edition = "2021"
 default-run = "dupscan"

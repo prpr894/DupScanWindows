@@ -1,3 +1,4 @@
+mod common;
 use dupscan::*;
 use std::{
     fs,
@@ -230,13 +231,10 @@ fn compare_resume_checks_confirmed_members_even_on_immediate_keep() {
     fs::create_dir(&samples).unwrap();
     for i in 0..2 {
         fs::write(samples.join(format!("first-{i}.txt")), "same short text").unwrap();
-        let body = "abcd".repeat(40000);
-        fs::write(
-            samples.join(format!("last-{i}.txt")),
-            format!("{i}{body}{i}"),
-        )
-        .unwrap();
     }
+    let (a, b) = common::edited_pair();
+    fs::write(samples.join("last-0.txt"), a).unwrap();
+    fs::write(samples.join("last-1.txt"), b).unwrap();
     let saved = checkpoint(&base, vec![samples.clone()], Mode::Similar, |p| {
         p.stage == Stage::Compare && p.groups == 1 && p.done >= 3
     });

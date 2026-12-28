@@ -294,7 +294,11 @@ export function Help({ close }: { close: () => void }) {
             确认。相似模式按每组首个文件比对，显示组内最低匹配分。图像和视频的感知哈希即使为
             100%，文件也可能不同。
           </p>
-          <p>相似文本支持 UTF-8 或 GBK，单文件上限 1 MiB。视频需要 PATH 中可用的 FFmpeg。</p>
+          <p>
+            文本支持 UTF-8、带 BOM 的 UTF-16 和 GB18030/GBK，单文件上限 256 MiB。
+            超过 32,768 字符时按连续四字片段估算相似度。快速筛选可能漏掉改动分散的文本，清理前请核对原文。
+            视频需要 PATH 中可用的 FFmpeg。
+          </p>
         </section>
         <ShieldCheck />
         <section>

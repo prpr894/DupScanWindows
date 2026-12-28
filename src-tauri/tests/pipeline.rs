@@ -1,3 +1,4 @@
+mod common;
 use dupscan::*;
 use std::{
     collections::HashSet,
@@ -475,15 +476,171 @@ fn readonly_system_and_replaced_files_are_never_recycled() {
 }
 
 #[test]
+fn legacy_text_cache_is_rebuilt_and_raw_digests_stay_independent() {
+    let (base, mut opts) = pair("legacy-cache");
+    opts.workers = 1;
+    opts.mode = Mode::Similar;
+    opts.threshold = 100;
+    let first = opts.roots[0].join("first.txt");
+    let second = opts.roots[0].join("second.txt");
+    let body = "中文原文\r\n".repeat(6000);
+    fs::write(&first, &body).unwrap();
+    fs::write(&second, &body).unwrap();
+    assert_eq!(run(&opts, &base).groups.len(), 1);
+    {
+        let db = rusqlite::Connection::open(base.join("cache.sqlite")).unwrap();
+        db.execute("ALTER TABLE fingerprints_v1 DROP COLUMN media_blob", [])
+            .unwrap();
+        let legacy = serde_json::json!({
+            "Text": {"sim":123,"chars":1234,"normalized":vec![0;32],"counts":vec![0;32]}
+        });
+        db.execute(
+            "UPDATE fingerprints_v1 SET media_fingerprint=?1",
+            [legacy.to_string()],
+        )
+        .unwrap();
+    }
+    let rebuilt = run(&opts, &base);
+    assert_eq!(rebuilt.progress.errors, 0);
+    assert_eq!(rebuilt.groups.len(), 1);
+    assert_eq!(rebuilt.progress.read_bytes, body.len() as u64);
+    let warm = run(&opts, &base);
+    assert_eq!(warm.progress.cache_hits, 2);
+    assert_eq!(warm.progress.read_bytes, 0);
+    // A change outside all three sample windows must invalidate the full
+    // digest even though the sample, size and normalized length still match.
+    let mut changed = body.into_bytes();
+    let pos = 900 * "中文原文\r\n".len();
+    changed[pos..pos + 3].copy_from_slice("改".as_bytes());
+    fs::write(&second, changed).unwrap();
+    assert!(run(&opts, &base).groups.is_empty());
+    opts.mode = Mode::Exact;
+    let exact = run(&opts, &base);
+    assert!(exact.groups.is_empty());
+    assert_eq!(exact.progress.read_bytes, 0);
+}
+
+#[test]
+fn oversize_text_rejected_before_sampling_or_decoding() {
+    let (base, mut opts) = pair("oversize");
+    opts.mode = Mode::Similar;
+    for name in ["first.txt", "second.txt"] {
+        fs::File::create(opts.roots[0].join(name))
+            .unwrap()
+            .set_len(256 * 1024 * 1024 + 1)
+            .unwrap();
+    }
+    let report = run(&opts, &base);
+    assert_eq!(report.progress.read_bytes, 0);
+    assert_eq!(report.progress.errors, 2);
+    assert!(report.issues.iter().all(|e| e.contains("256 MiB")));
+}
+
+#[test]
+fn text_length_boundary_is_symmetric() {
+    for reverse in [false, true] {
+        let (base, mut opts) = pair("short-boundary");
+        opts.mode = Mode::Similar;
+        opts.threshold = 99;
+        opts.workers = 1;
+        let short = "风起云涌".repeat(32);
+        let long = format!("{short}。");
+        let bodies = if reverse {
+            [&long, &short]
+        } else {
+            [&short, &long]
+        };
+        for (name, body) in ["first.txt", "second.txt"].into_iter().zip(bodies) {
+            fs::write(opts.roots[0].join(name), body).unwrap();
+        }
+        let report = run(&opts, &base);
+        assert_eq!(report.groups.len(), 1, "reverse={reverse}");
+        assert!((report.groups[0].score - 100. * 128. / 129.).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn dispersed_edits_match_across_parallel_and_serial_batches() {
+    let base = space("dispersed");
+    let root = base.join("scan");
+    fs::create_dir(&root).unwrap();
+    let mut opts = options(root.clone());
+    opts.mode = Mode::Similar;
+    opts.threshold = 85;
+    let mut rng = 7_u32;
+    for id in 0..24 {
+        let mut original = String::new();
+        let mut edited = String::new();
+        for i in 0..1400 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let c = char::from_u32(0x4e00 + (rng >> 20)).unwrap();
+            original.push(c);
+            edited.push(if i % 7 == 0 { '。' } else { c });
+        }
+        fs::write(root.join(format!("{id:02}-a.txt")), original).unwrap();
+        fs::write(root.join(format!("{id:02}-b.txt")), edited).unwrap();
+    }
+    let parallel = run(&opts, &base);
+    opts.workers = 1;
+    let serial = run(&opts, &base);
+    assert_eq!(parallel.groups.len(), serial.groups.len());
+    assert_eq!(serial.groups.len(), 24);
+    assert_eq!(
+        serde_json::to_value(parallel.groups).unwrap(),
+        serde_json::to_value(serial.groups).unwrap()
+    );
+}
+
+#[test]
 fn long_text_limit_and_invalid_inputs_are_explicit() {
     let (base, mut o) = pair("limit");
-    fs::write(o.roots[0].join("large.txt"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
+    // Large (>1 MiB) text with minor header/footer differences must now match.
+    let mut novel = String::new();
+    for i in 0..16_000 {
+        novel.push_str(&format!(
+            "第{i}章 星河浩瀚，少年行于古道之间，忽闻远方钟声悠扬，心神微震。\n"
+        ));
+    }
+    assert!(novel.len() > 1024 * 1024);
+    let novel_alt = format!("【首发广告】\n{novel}\n【求收藏】");
+    fs::write(o.roots[0].join("large-a.txt"), &novel).unwrap();
+    fs::write(o.roots[0].join("large-b.txt"), &novel_alt).unwrap();
+
+    // Cross-encoding exact match: UTF-16LE BOM and GB18030 matching UTF-8.
+    let sample = "跨编码小说测试内容\r\n第一行正文";
+    fs::write(
+        o.roots[0].join("enc-utf8.txt"),
+        "跨编码小说测试内容\n第一行正文",
+    )
+    .unwrap();
+    let mut utf16le = vec![0xFF, 0xFE];
+    for cu in sample.encode_utf16() {
+        utf16le.extend_from_slice(&cu.to_le_bytes());
+    }
+    fs::write(o.roots[0].join("enc-utf16.txt"), &utf16le).unwrap();
+    let (gb, _, _) = encoding_rs::GB18030.encode(sample);
+    fs::write(o.roots[0].join("enc-gb.txt"), gb.as_ref()).unwrap();
+
+    // Plain binary containing NUL byte without UTF-16 BOM must still error.
     fs::write(o.roots[0].join("binary.txt"), b"zero\0inside").unwrap();
+
     o.mode = Mode::Similar;
     o.kinds = vec![Kind::Text];
     let r = run(&o, &base);
-    assert_eq!(r.progress.errors, 2);
-    assert_eq!(r.groups.len(), 1);
+    assert_eq!(r.progress.errors, 1, "issues: {:?}", r.issues);
+    assert_eq!(r.groups.len(), 3);
+    let enc_group = r
+        .groups
+        .iter()
+        .find(|g| g.files.len() == 3)
+        .expect("expected 3-file cross-encoding group");
+    for f in &enc_group.files {
+        assert_eq!(
+            preview(f).unwrap().text.as_deref(),
+            Some("跨编码小说测试内容\n第一行正文")
+        );
+    }
+
     o.threshold = 101;
     assert!(o.validate().is_err());
     o.threshold = 90;
@@ -515,9 +672,9 @@ fn interrupt_after_match(mode: Mode, discard: bool, paused: bool) {
                 .unwrap();
         }
     } else {
-        let text = "abcd".repeat(40000);
-        fs::write(rest.join("slow-a.txt"), format!("1{text}1")).unwrap();
-        fs::write(rest.join("slow-b.txt"), format!("2{text}2")).unwrap();
+        let (a, b) = common::edited_pair();
+        fs::write(rest.join("slow-a.txt"), a).unwrap();
+        fs::write(rest.join("slow-b.txt"), b).unwrap();
     }
     let options = Options {
         roots: vec![rest, first],
@@ -704,9 +861,9 @@ fn save_and_resume_progress_in_exact_and_similar_modes() {
                     .unwrap();
             }
         } else {
-            let text = "abcd".repeat(40000);
-            fs::write(rest.join("slow-a.txt"), format!("1{text}1")).unwrap();
-            fs::write(rest.join("slow-b.txt"), format!("2{text}2")).unwrap();
+            let (a, b) = common::edited_pair();
+            fs::write(rest.join("slow-a.txt"), a).unwrap();
+            fs::write(rest.join("slow-b.txt"), b).unwrap();
         }
         let options = Options {
             roots: vec![rest, first],
@@ -737,7 +894,21 @@ fn save_and_resume_progress_in_exact_and_similar_modes() {
         ctl.set_paused(true);
         let prog_path = base.join("checkpoint.dsprog");
         let snap = hub.capture(&ctl).unwrap();
+        assert_eq!(snap.version, 2);
         save_progress_file(&prog_path, &snap).unwrap();
+        if mode == Mode::Similar {
+            let mut old = serde_json::to_value(&snap).unwrap();
+            old["version"] = serde_json::json!(1);
+            let fp = &mut old["phase"]["entries"][0][1]["Text"];
+            fp["counts"] = serde_json::json!(vec![0; 32]);
+            fp["sim"] = serde_json::json!(123);
+            let old_path = base.join("old.dsprog");
+            fs::write(&old_path, serde_json::to_vec(&old).unwrap()).unwrap();
+            assert!(load_archive_file(&old_path)
+                .err()
+                .unwrap()
+                .contains("v1.0.0"));
+        }
         ctl.cancel();
         let _ = worker.join().unwrap();
 

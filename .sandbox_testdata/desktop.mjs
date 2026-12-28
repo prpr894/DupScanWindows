@@ -257,9 +257,6 @@ if (enabled('partial')) {
         )
         sparse.push(file)
         await fs.truncate(file, 4 * 1024 ** 3)
-        await fs.writeFile(path.join(later, marker + '.txt'), marker + 'abcd'.repeat(110000) + marker, {
-          flag: 'wx',
-        })
       }
       await folder(first)
       await btn('手动输入路径').click()
@@ -338,6 +335,20 @@ if (enabled('partial')) {
       await choice('放弃结果').click()
       await page.getByRole('heading', { name: '扫描已取消' }).waitFor()
       assert.equal(await page.locator('.group-row').count(), 0)
+      // A large pair now finishes before the UI can render the cancel button.
+      // Equal bigram counts force real edit comparisons on unrelated short texts.
+      let seed = 123
+      for (let i = 0; i < 2048; i++) {
+        const letters = Array.from({ length: 60 }, (_, k) => String.fromCharCode(65 + k))
+        for (let k = letters.length - 1; k > 0; k--) {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+          const j = (seed >>> 8) % (k + 1)
+          const tmp = letters[k]
+          letters[k] = letters[j]
+          letters[j] = tmp
+        }
+        await fs.writeFile(path.join(later, i + '.txt'), '|' + letters.join('|') + '|', { flag: 'wx' })
+      }
       await mode(true)
       await btn('视频').click()
       await stopAfterPair()

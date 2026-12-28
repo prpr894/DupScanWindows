@@ -1,7 +1,7 @@
 use crate::{
     archive::{
-        now_millis, PhaseState, ProgressArchive, SavedFile, SavedGroup, SavedJob, ARCHIVE_VERSION,
-        PROGRESS_MAGIC,
+        now_millis, PhaseState, ProgressArchive, SavedFile, SavedGroup, SavedJob, PROGRESS_MAGIC,
+        PROGRESS_VERSION,
     },
     cache::{Cache, CacheWriter, Cached, SaveRecord},
     enumerate::{self, DirJob, EnumLive},
@@ -12,15 +12,88 @@ use crate::{
 };
 use rayon::{prelude::*, ThreadPool, ThreadPoolBuilder};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::Hash,
-    io::{Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 const DB_FLUSH_BATCH: usize = 128;
+
+/// Process-local exact-byte deduplication for Stage::Fingerprint so identical
+/// novel copies only pay text decoding and MinHash computation once.
+struct TextDedupState {
+    dup_sizes: HashSet<u64>,
+    partial_seen: Mutex<HashSet<(u64, [u8; 32])>>,
+    exact_fps: Mutex<HashMap<(u64, [u8; 32]), media::Fingerprint>>,
+}
+
+impl TextDedupState {
+    fn fingerprint(
+        &self,
+        handle: &mut std::fs::File,
+        size: u64,
+        cached: &mut Cached,
+        ctl: &Control,
+    ) -> Result<media::Fingerprint, String> {
+        // A validated digest from an exact scan can identify a previously
+        // decoded copy without sampling or reading the same bytes again.
+        if let Some(digest) = cached.full {
+            if let Some(fp) = self.exact_fps.lock().unwrap().get(&(size, digest)).cloned() {
+                return Ok(fp);
+            }
+        }
+        let (digest, fp) = if size <= hash::SAMPLE as u64 {
+            let mut bytes = vec![0; size as usize];
+            handle.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+            ctl.add_read_bytes(size);
+            let digest = *blake3::hash(&bytes).as_bytes();
+            cached.partial = Some(digest);
+            cached.full = Some(digest);
+            if let Some(fp) = self.exact_fps.lock().unwrap().get(&(size, digest)).cloned() {
+                return Ok(fp);
+            }
+            (digest, media::fingerprint_text_bytes(&bytes)?)
+        } else {
+            let partial = if let Some(p) = cached.partial {
+                p
+            } else {
+                let p = hash::partial(handle, size)?;
+                ctl.add_read_bytes(hash::SAMPLE as u64);
+                cached.partial = Some(p);
+                handle.rewind().map_err(|e| e.to_string())?;
+                p
+            };
+            let first = self.partial_seen.lock().unwrap().insert((size, partial));
+            // A sample collision alone never establishes byte equality.
+            if !first && cached.full.is_none() {
+                cached.full = Some(hash::full(handle, ctl, true)?);
+                handle.rewind().map_err(|e| e.to_string())?;
+            }
+            if let Some(digest) = cached.full {
+                if let Some(fp) = self.exact_fps.lock().unwrap().get(&(size, digest)).cloned() {
+                    return Ok(fp);
+                }
+                (
+                    digest,
+                    media::fingerprint_text_stream(handle, ctl, false)?.0,
+                )
+            } else {
+                let (fp, digest) = media::fingerprint_text_stream(handle, ctl, true)?;
+                let digest = digest.ok_or("无法计算文本完整摘要")?;
+                cached.full = Some(digest);
+                (digest, fp)
+            }
+        };
+        self.exact_fps
+            .lock()
+            .unwrap()
+            .insert((size, digest), fp.clone());
+        Ok(fp)
+    }
+}
 
 #[derive(Clone)]
 struct Job {
@@ -42,11 +115,15 @@ impl Job {
         &mut self,
         stage: Stage,
         ffmpeg: Option<&Path>,
+        text_dedup: Option<&TextDedupState>,
         ctl: &Control,
     ) -> Result<(), String> {
         ctl.check()?;
         let item = &mut self.file;
         self.dirty = false;
+        if stage == Stage::Fingerprint && item.kind == Kind::Text && item.size > media::TEXT_LIMIT {
+            return Err("文本超过 256 MiB 相似比对上限".into());
+        }
         if stage == Stage::Full && self.cached.full.is_some() {
             // A small file was already read in full at L2. Count only actual DB reuse here.
             if item.size > hash::SAMPLE as u64 {
@@ -134,10 +211,17 @@ impl Job {
                 self.dirty = true;
             }
             Stage::Fingerprint => {
-                self.cached.media = Some(media::fingerprint(&mut handle, item, ffmpeg, ctl)?);
-                if item.kind != Kind::Video {
-                    ctl.add_read_bytes(item.size);
-                }
+                let dedup = text_dedup
+                    .filter(|d| item.kind == Kind::Text && d.dup_sizes.contains(&item.size));
+                self.cached.media = Some(if let Some(dedup) = dedup {
+                    dedup.fingerprint(&mut handle, item.size, &mut self.cached, ctl)?
+                } else {
+                    let fp = media::fingerprint(&mut handle, item, ffmpeg, ctl)?;
+                    if item.kind == Kind::Image {
+                        ctl.add_read_bytes(item.size);
+                    }
+                    fp
+                });
                 self.dirty = true;
                 if let Some(media::Fingerprint::Image { width, height, .. }) = &self.cached.media {
                     item.width = *width;
@@ -278,7 +362,7 @@ impl CheckpointHub {
             };
             Ok(Some(ProgressArchive {
                 magic: PROGRESS_MAGIC.into(),
-                version: ARCHIVE_VERSION,
+                version: PROGRESS_VERSION,
                 saved_at: now_millis(),
                 options: g.options.clone(),
                 disk: g.disk,
@@ -327,6 +411,7 @@ enum Matches {
 struct Pipeline<'a> {
     control: &'a Control,
     pool: ThreadPool,
+    auto_workers: bool,
     db_path: &'a Path,
     disk: Disk,
     stages: Vec<StageStats>,
@@ -402,6 +487,7 @@ impl Pipeline<'_> {
         &mut self,
         stage: Stage,
         slots: &Slots,
+        text_dedup: Option<&TextDedupState>,
         accept: impl Fn(&Job, &mut Progress) + Sync,
     ) -> Result<(), String> {
         let ctl = self.control;
@@ -450,7 +536,7 @@ impl Pipeline<'_> {
                 return;
             }
             let mut j = slots[idx].lock().unwrap().job.clone();
-            if let Err(e) = j.process(stage, ffmpeg, ctl) {
+            if let Err(e) = j.process(stage, ffmpeg, text_dedup, ctl) {
                 j.valid = false;
                 if e.starts_with("硬链接") {
                     ctl.add_skipped(1);
@@ -540,7 +626,7 @@ impl Pipeline<'_> {
             }
         }
         let by_hash = Mutex::new(counts);
-        let completed = self.process_slots(Stage::Full, &slots, |j, p| {
+        let completed = self.process_slots(Stage::Full, &slots, None, |j, p| {
             let mut by_hash = by_hash.lock().unwrap();
             let count = by_hash.entry((j.file.size, j.file.full)).or_insert(0_usize);
             *count += 1;
@@ -594,7 +680,7 @@ impl Pipeline<'_> {
         let timer = self.begin(Stage::Partial, slots.len(), resumed, || {
             LivePhase::Jobs(slots.clone())
         });
-        self.process_slots(Stage::Partial, &slots, |_, _| {})?;
+        self.process_slots(Stage::Partial, &slots, None, |_, _| {})?;
         let mut jobs: Vec<_> = completed_jobs(&slots).collect();
         drop(slots);
         retain_collisions(&mut jobs, |j| (j.file.size, j.cached.partial), ctl)?;
@@ -612,7 +698,25 @@ impl Pipeline<'_> {
         let timer = self.begin(Stage::Fingerprint, slots.len(), resumed, || {
             LivePhase::Jobs(slots.clone())
         });
-        self.process_slots(Stage::Fingerprint, &slots, |_, _| {})?;
+        let mut size_counts = HashMap::<u64, usize>::new();
+        for s in slots.iter() {
+            let sg = s.lock().unwrap();
+            if !sg.done && sg.job.valid && sg.job.file.kind == Kind::Text {
+                *size_counts.entry(sg.job.file.size).or_insert(0) += 1;
+            }
+        }
+        let dup_sizes: HashSet<u64> = size_counts
+            .into_iter()
+            .filter_map(|(size, count)| (count > 1).then_some(size))
+            .collect();
+        let text_dedup = (!dup_sizes.is_empty()).then(|| TextDedupState {
+            dup_sizes,
+            partial_seen: Mutex::new(HashSet::new()),
+            exact_fps: Mutex::new(HashMap::new()),
+        });
+        self.process_slots(Stage::Fingerprint, &slots, text_dedup.as_ref(), |_, _| {})?;
+        // Release duplicate fingerprints before building the full comparison index.
+        drop(text_dedup);
         let mut entries: Vec<_> = completed_jobs(&slots)
             .filter_map(|j| Some((j.file, j.cached.media?)))
             .collect();
@@ -638,7 +742,25 @@ impl Pipeline<'_> {
                 live: live.clone(),
             }
         });
-        ctl.allow_partial(similar::compare_from(&entries, threshold, ctl, &live))?;
+        let has_text = entries.iter().any(|(f, _)| f.kind == Kind::Text);
+        // Decouple CPU-bound compare scoring from HDD sequential I/O when workers is auto.
+        let cpu_pool = (self.pool.current_num_threads() == 1 && self.auto_workers && has_text)
+            .then(|| {
+                let n = std::thread::available_parallelism()
+                    .map_or(4, usize::from)
+                    .clamp(2, 8);
+                build_pool(n).ok()
+            })
+            .flatten();
+        let compare_pool = cpu_pool.as_ref().unwrap_or(&self.pool);
+        ctl.allow_partial(similar::compare_from(
+            &entries,
+            threshold,
+            ctl,
+            &live,
+            Some(compare_pool),
+            self.disk,
+        ))?;
         let count = live
             .lock()
             .unwrap()
@@ -843,6 +965,7 @@ pub fn scan_with_hub(
     let mut pipeline = Pipeline {
         control,
         pool: build_pool(workers)?,
+        auto_workers: options.workers == 0,
         disk,
         db_path,
         stages: vec![],
@@ -902,6 +1025,7 @@ pub fn resume_scan_with_hub(
     let mut pipeline = Pipeline {
         control,
         pool,
+        auto_workers: options.workers == 0,
         disk: archive.disk,
         db_path,
         stages: archive.stages,

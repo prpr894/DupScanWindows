@@ -3,8 +3,37 @@
 //! pause/cancel inside one comparison.
 use crate::Control;
 use rapidfuzz::distance::levenshtein;
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
+/// Cached character representation so repeated comparisons against the same anchor
+/// or query do not re-allocate and decode UTF-8 on every candidate.
+pub(crate) enum PreparedText {
+    Ascii(Arc<[u8]>),
+    Chars(Arc<[char]>),
+}
+impl PreparedText {
+    pub(crate) fn from_str(s: &str) -> Self {
+        if s.is_ascii() {
+            Self::Ascii(Arc::from(s.as_bytes()))
+        } else {
+            Self::Chars(Arc::from(s.chars().collect::<Vec<_>>()))
+        }
+    }
+    pub(crate) fn byte_size(&self) -> usize {
+        match self {
+            Self::Ascii(b) => b.len(),
+            Self::Chars(c) => c.len() * std::mem::size_of::<char>(),
+        }
+    }
+    fn as_chars(&self) -> Cow<'_, [char]> {
+        match self {
+            Self::Chars(c) => Cow::Borrowed(c),
+            Self::Ascii(b) => Cow::Owned(b.iter().map(|&x| x as char).collect()),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn score(
     a: &str,
     b: &str,
@@ -12,14 +41,57 @@ pub(crate) fn score(
     threshold: u8,
     ctl: &Control,
 ) -> Result<f64, String> {
-    ctl.check()?;
     let budget = longer as usize * (100 - threshold as usize) / 100;
-    let left: Vec<_> = a.chars().collect();
-    let right: Vec<_> = b.chars().collect();
+    let left = PreparedText::from_str(a);
+    let right = PreparedText::from_str(b);
+    Ok(score_prepared(&left, &right, longer, budget, ctl)?.unwrap_or(0.))
+}
+
+pub(crate) fn score_prepared(
+    a: &PreparedText,
+    b: &PreparedText,
+    longer: u32,
+    max_dist: usize,
+    ctl: &Control,
+) -> Result<Option<f64>, String> {
+    ctl.check()?;
+    if let (PreparedText::Ascii(left), PreparedText::Ascii(right)) = (a, b) {
+        let (short, long) = if left.len() <= right.len() {
+            (&left[..], &right[..])
+        } else {
+            (&right[..], &left[..])
+        };
+        let start = short.iter().zip(long).take_while(|(x, y)| x == y).count();
+        let end = short[start..]
+            .iter()
+            .rev()
+            .zip(long[start..].iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        let pattern = &short[start..short.len() - end];
+        let text = &long[start..long.len() - end];
+        if pattern.len().abs_diff(text.len()) > max_dist {
+            return Ok(None);
+        }
+        if pattern.is_empty() {
+            return Ok((text.len() <= max_dist).then(|| pct_value(text.len(), longer)));
+        }
+        if pattern.len().max(text.len()) <= 32768 {
+            let args = levenshtein::Args::default().score_cutoff(max_dist);
+            let dist = levenshtein::distance_with_args(
+                pattern.iter().copied(),
+                text.iter().copied(),
+                &args,
+            );
+            return Ok(dist.map(|d| pct_value(d, longer)));
+        }
+    }
+    let left = a.as_chars();
+    let right = b.as_chars();
     let (short, long) = if left.len() <= right.len() {
-        (&left, &right)
+        (&left[..], &right[..])
     } else {
-        (&right, &left)
+        (&right[..], &left[..])
     };
     let start = short.iter().zip(long).take_while(|(x, y)| x == y).count();
     let end = short[start..]
@@ -30,22 +102,22 @@ pub(crate) fn score(
         .count();
     let pattern = &short[start..short.len() - end];
     let text = &long[start..long.len() - end];
-    if pattern.len().abs_diff(text.len()) > budget {
-        return Ok(0.);
+    if pattern.len().abs_diff(text.len()) > max_dist {
+        return Ok(None);
     }
     if pattern.is_empty() {
-        return Ok(percent(Some(text.len()), longer));
+        return Ok((text.len() <= max_dist).then(|| pct_value(text.len(), longer)));
     }
     if pattern.len().max(text.len()) <= 32768 {
-        let args = levenshtein::Args::default().score_cutoff(budget);
+        let args = levenshtein::Args::default().score_cutoff(max_dist);
         let dist =
             levenshtein::distance_with_args(pattern.iter().copied(), text.iter().copied(), &args);
-        return Ok(percent(dist, longer));
+        return Ok(dist.map(|d| pct_value(d, longer)));
     }
-    Ok(percent(distance(pattern, text, budget, ctl)?, longer))
+    Ok(distance(pattern, text, max_dist, ctl)?.map(|d| pct_value(d, longer)))
 }
-fn percent(distance: Option<usize>, longer: u32) -> f64 {
-    distance.map_or(0., |d| 100. - 100. * d as f64 / f64::from(longer.max(1)))
+fn pct_value(distance: usize, longer: u32) -> f64 {
+    100. - 100. * distance as f64 / f64::from(longer.max(1))
 }
 
 #[inline]

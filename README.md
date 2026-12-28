@@ -2,13 +2,13 @@
 
 DupScan 是一款简体中文的 Windows x64 文件查重工具。它可以跨文件夹、跨磁盘查找重复文件，也能找出经过缩放的照片、改写过的文本和重新转码的视频。扫描和比对在本机完成。
 
-**[下载独立版](https://github.com/prpr894/DupScanWindows/releases/download/v1.0.0/DupScan.exe)** · **[下载中文安装包](https://github.com/prpr894/DupScanWindows/releases/download/v1.0.0/DupScan_1.0.0_x64-setup.exe)** · [SHA-256 校验值](https://github.com/prpr894/DupScanWindows/releases/download/v1.0.0/SHA256SUMS.txt) · [最新版本](https://github.com/prpr894/DupScanWindows/releases/latest)
+**[下载独立版](https://github.com/prpr894/DupScanWindows/releases/download/v1.0.1/DupScan.exe)** · **[下载中文安装包](https://github.com/prpr894/DupScanWindows/releases/download/v1.0.1/DupScan_1.0.1_x64-setup.exe)** · [SHA-256 校验值](https://github.com/prpr894/DupScanWindows/releases/download/v1.0.1/SHA256SUMS.txt) · [最新版本](https://github.com/prpr894/DupScanWindows/releases/latest)
 
 ![DupScan 扫描结果界面，左侧显示重复文件组，右侧并排预览两张图片](docs/preview.png)
 
 ## 安装与使用
 
-v1.0.0 提供两种运行方式。独立版下载后直接打开 `DupScan.exe`，安装包则将程序安装到当前用户账户。两者都需要 Microsoft Edge WebView2 Runtime。发布文件未使用代码签名证书，可在下载目录打开 PowerShell，用下列命令计算已下载文件的 SHA-256，并与上方校验值核对。
+v1.0.1 提供两种运行方式。独立版下载后直接打开 `DupScan.exe`，安装包则将程序安装到当前用户账户。两者都需要 Microsoft Edge WebView2 Runtime。发布文件未使用代码签名证书，可在下载目录打开 PowerShell，用下列命令计算已下载文件的 SHA-256，并与上方校验值核对。
 
 ```powershell
 Get-FileHash -Algorithm SHA256 -Path .\DupScan*.exe
@@ -20,7 +20,7 @@ Get-FileHash -Algorithm SHA256 -Path .\DupScan*.exe
 | --- | --- | --- |
 | 改过文件名、移过目录的相同副本 | 精确重复 | 文件大小与完整 BLAKE3 摘要 |
 | 缩放或重新压缩的照片 | 相似内容 → 图片 | 画面感知哈希和近纯色图的色差 |
-| 换行、编码不同或局部修改的文档、源代码 | 相似内容 → 文本 | 统一换行后按字符计算编辑距离 |
+| 换行、编码不同或局部修改的文档、源代码 | 相似内容 → 文本 | 统一换行后，短文计算编辑距离，长文比较连续四字片段 |
 | 重新转码或调整分辨率的视频 | 相似内容 → 视频 | 按时间顺序比较五帧画面 |
 
 相似度阈值默认为 85%，可在 50% 至 100% 之间调整。只想找内容完全相同的文件时，请选择“精确重复”。**相似模式下即使得分为 100%，文件也可能存在差异。**
@@ -52,6 +52,8 @@ Get-FileHash -Algorithm SHA256 -Path .\DupScan*.exe
 | 稍后查看完整或部分结果 | 点击“保存结果”，生成 `.dsres` | 用“加载存档”打开结果，重新勾选待处理文件 |
 | 稍后接着扫描 | 先暂停，再点击“保存进度”，生成 `.dsprog` | 用“加载存档”恢复暂停状态，再点击“继续扫描” |
 
+**从 v1.0.0 升级时**，原有的 `.dsres` 结果可以直接打开。已保存旧版文本指纹的 `.dsprog` 进度请用 v1.0.0 继续，或在新版重新扫描。首次复扫会自动更新旧文本指纹。
+
 重新扫描、改变条件或退出应用前，请先保存需要保留的结果。清理后保存的列表仅含剩余匹配，报告仍保留原始发现数和空间统计。续扫会复核扫描范围、排除规则和已验证的文件身份。若文件发生变化，或需要纳入已扫目录中的新增文件，请重新扫描。
 
 ## 文件保护与隐私
@@ -68,16 +70,17 @@ Get-FileHash -Algorithm SHA256 -Path .\DupScan*.exe
 ```text
 选择目录 → 枚举与过滤
               ├─ 精确重复 → 按大小分组 → 局部指纹 → 完整摘要
-              └─ 相似内容 → 提取媒体特征 → BK 树筛选 → 计算相似度
+              └─ 相似内容 → 提取媒体特征 → 精确折叠 / LSH 倒排 / BK 树 → 计算相似度
                          ↓
               分组预览 → 人工确认 → 文件复核 → Windows 回收站
 ```
 
 - **精确扫描。** 合并重叠的根目录。默认排除 `Windows`、`System Volume Information`、`$RECYCLE.BIN`、`node_modules` 和 `.git`，跳过零字节文件、链接、目录联接、系统及离线项。大小唯一的文件无需读取内容。超过 12 KiB 的同大小文件分别读取头、中、尾各 4 KiB，采样一致后再计算完整摘要。较小的文件一次读完，摘要可以复用。
 - **图片。** 支持 JPG、PNG、WebP、BMP 和 GIF 首帧。大幅裁剪、旋转及近纯色内容都可能影响匹配。
-- **文本。** 支持 UTF-8、GBK 等编码，单文件上限为 1 MiB。使用 SimHash 粗筛后再计算编辑距离，改写较多的文本可能漏检。预览最多显示 4,096 个字符。
+- **文本。** 支持 UTF-8、带 BOM 的 UTF-16 和 GB18030/GBK，单文件上限 256 MiB。先统一换行并匹配内容摘要，再按长度和连续四字片段的 MinHash 索引筛选候选。双方均不超过 32,768 个字符时，对候选计算字符编辑距离。任一方超过该长度时，按片段重合率估算 Dice 相似度，并检查相邻字符对的出现次数，无需再次读取全文。
+- **如何理解文本得分。** 相似扫描可能漏掉改动分散的文本。重复段落、章节重排等也可能使长文得分偏高。100% 阈值只匹配解码和统一换行后相同的文本。预览只显示前 4,096 个字符，清理前建议核对完整原文。
 - **视频。** 在时长的 10%、30%、50%、70%、90% 处抽帧，不比较音轨。剪辑、片头或变速可能影响匹配。`.ts` 按文本处理，`.mts` 和 `.m2ts` 按视频处理。
-- **性能。** 自动模式下，所有所选卷都识别为 SSD 时并发读取，遇到机械硬盘或无法识别的设备时使用单线程。复扫仍会检查文件身份。缓存不可用时直接读取文件。结果列表使用虚拟滚动，但候选索引仍占用内存，扫描大量文件时可分批缩小范围。
+- **性能。** 自动模式下，所有所选卷都识别为 SSD 时并发读取，遇到机械硬盘或无法识别的设备时串行读盘。自动线程设置下，文本比对可并行计算。复扫仍会检查文件身份。缓存不可用时直接读取文件。结果列表使用虚拟滚动，但候选索引仍占用内存，扫描大量文件时可分批缩小范围。
 
 ## 从源码构建
 
@@ -123,7 +126,9 @@ npm run tauri -- build
 npm run test:desktop -- exact media partial stress video archive
 ```
 
-单独复现基准时，先生成样本并构建桌面应用，再运行以下命令。
+单独测试文本相似扫描时，在加载 `scripts/env.ps1` 后运行 `cargo run --release --locked --manifest-path src-tauri/Cargo.toml --example text_benchmark`。该示例生成 5,880 份合成文本，分别核对首次扫描和缓存复扫的 810 对预期文件，并在成功后清理样本。结果仅代表这组语料。
+
+单独复现精确查重基准时，先生成样本并构建桌面应用，再运行以下命令。
 
 ```powershell
 ./.sandbox_testdata/benchmark.ps1 -Runs 5

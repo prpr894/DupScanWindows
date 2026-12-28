@@ -38,9 +38,26 @@ impl Cache {
             PRAGMA temp_store=MEMORY;
             CREATE TABLE IF NOT EXISTS fingerprints_v1(
                 path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
-                identity TEXT NOT NULL, partial_hash BLOB, full_hash BLOB, media_fingerprint TEXT
+                identity TEXT NOT NULL, partial_hash BLOB, full_hash BLOB,
+                media_fingerprint TEXT, media_blob BLOB
             ) WITHOUT ROWID;",
         )?;
+        // Seamless migration for existing v1 SQLite caches lacking media_blob.
+        let has_blob: bool = {
+            let mut stmt = db.prepare("PRAGMA table_info(fingerprints_v1)")?;
+            let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for name in names {
+                if name?.eq_ignore_ascii_case("media_blob") {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_blob {
+            db.execute("ALTER TABLE fingerprints_v1 ADD COLUMN media_blob BLOB", [])?;
+        }
         Ok(Self(db))
     }
 
@@ -57,7 +74,7 @@ impl Cache {
         let mut results = Vec::with_capacity(files.len());
         let outcome = (|| -> Result<rusqlite::Result<()>, String> {
             let mut stmt = match tx.prepare_cached(
-                "SELECT identity,partial_hash,full_hash,media_fingerprint
+                "SELECT identity,partial_hash,full_hash,media_fingerprint,media_blob
                 FROM fingerprints_v1 WHERE path=? AND size=? AND mtime=?",
             ) {
                 Ok(s) => s,
@@ -72,13 +89,20 @@ impl Cache {
                         params![file.path, file.size as i64, file.stamp.mtime as i64],
                         |r| {
                             let encoded: Option<String> = r.get(3)?;
+                            let blob: Option<Vec<u8>> = r.get(4)?;
+                            let media = blob
+                                .as_deref()
+                                .and_then(Fingerprint::from_bytes)
+                                .or_else(|| {
+                                    encoded
+                                        .and_then(|s| serde_json::from_str::<Fingerprint>(&s).ok())
+                                })
+                                .filter(|fp| fp.matches(file.kind));
                             Ok(Cached {
                                 identity: r.get(0)?,
                                 partial: r.get(1)?,
                                 full: r.get(2)?,
-                                media: encoded
-                                    .and_then(|s| serde_json::from_str::<Fingerprint>(&s).ok())
-                                    .filter(|fp| fp.matches(file.kind)),
+                                media,
                             })
                         },
                     )
@@ -102,15 +126,11 @@ impl Cache {
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO fingerprints_v1
-                (path,size,mtime,identity,partial_hash,full_hash,media_fingerprint)
-                VALUES(?,?,?,?,?,?,?)",
+                (path,size,mtime,identity,partial_hash,full_hash,media_fingerprint,media_blob)
+                VALUES(?,?,?,?,?,?,NULL,?)",
             )?;
             for r in values {
-                let encoded = r
-                    .cached
-                    .media
-                    .as_ref()
-                    .and_then(|m| serde_json::to_string(m).ok());
+                let blob = r.cached.media.as_ref().map(Fingerprint::to_bytes);
                 stmt.execute(params![
                     r.path,
                     r.size as i64,
@@ -118,7 +138,7 @@ impl Cache {
                     r.cached.identity,
                     r.cached.partial,
                     r.cached.full,
-                    encoded
+                    blob
                 ])?;
             }
         }
